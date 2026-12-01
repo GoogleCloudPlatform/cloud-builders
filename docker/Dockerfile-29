@@ -1,0 +1,72 @@
+ARG BASE_IMAGE=marketplace.gcr.io/google/ubuntu2404
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH
+
+# APT_AUTH is optional and used for local workstation builds to authenticate
+# us-apt.pkg.dev and is not used when in Cloud Build where ambient credentials are used.
+ARG APT_AUTH=""
+ARG USE_PUBLIC_DEPS="true"
+
+# DOCKER_CE_VERSION pins the upstream Docker CE train. Keep it constrained to the
+# 29 major release so that :29 never rolls forward into a breaking major version.
+ARG DOCKER_CE_VERSION="5:29.*"
+
+# Docker's APT repo carries newer versions than Ubuntu universe, which we need
+# for vulnerability fixes.
+RUN . /etc/os-release && \
+    ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" && \
+    if [ "${USE_PUBLIC_DEPS}" != "true" ] && [ "${TARGETARCH}" = "amd64" ]; then \
+        if [ -f /etc/apt/sources.list ]; then mv /etc/apt/sources.list /etc/apt/sources.list.bak; fi && \
+        if [ -d /etc/apt/sources.list.d ]; then mv /etc/apt/sources.list.d /etc/apt/sources.list.d.bak; fi && \
+        mkdir -p /etc/apt/sources.list.d && \
+        if [ -n "${APT_AUTH}" ]; then echo "${APT_AUTH}" > /etc/apt/auth.conf; fi && \
+        # Temporarily disable TLS validation to install ca-certificates; package signatures are still verified via GPG.
+        echo 'Acquire::https::Verify-Peer "false";' > /etc/apt/apt.conf.d/99ssl && \
+        echo 'Acquire::https::Verify-Host "false";' >> /etc/apt/apt.conf.d/99ssl && \
+        # 1. Configure Apt to use internal Ubuntu mirrors via HTTPS
+        REPO_URL="https://us-apt.pkg.dev/remote/artifact-foundry-prod/ubuntu-3p-remote" ; \
+        echo "deb ${REPO_URL}-${VERSION_CODENAME} ${VERSION_CODENAME} main universe" > /etc/apt/sources.list.d/artifact-registry.list && \
+        echo "deb ${REPO_URL}-${VERSION_CODENAME}-updates ${VERSION_CODENAME}-updates main universe" >> /etc/apt/sources.list.d/artifact-registry.list && \
+        echo "deb ${REPO_URL}-${VERSION_CODENAME}-security ${VERSION_CODENAME}-security main universe" >> /etc/apt/sources.list.d/artifact-registry.list ; \
+    fi && \
+    \
+    # 2. Bootstrap ca-certificates, then enforce standard TLS verification
+    apt-get update -qqy && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -f /etc/apt/apt.conf.d/99ssl && \
+    \
+    # 3. Update, upgrade, and install base utilities
+    apt-get dist-upgrade -yq && \
+    apt-get install -y --no-install-recommends \
+        curl \
+        make \
+        gnupg \
+        python3 \
+        python-is-python3 && \
+    \
+    # 4. Register Docker Inc.'s APT repo
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | \
+        gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg && \
+    echo "deb [arch=${ARCH} signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list && \
+    \
+    # 5. Install the latest upstream Docker 29 release and plugins
+    apt-get update -qqy && \
+    apt-get install -y --no-install-recommends \
+        docker-ce="${DOCKER_CE_VERSION}" \
+        docker-ce-cli="${DOCKER_CE_VERSION}" \
+        docker-buildx-plugin \
+        docker-compose-plugin && \
+    \
+    # 6. Clean up temporary files, caches, and package lists
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/log/* /tmp/* /var/tmp/* /etc/apt/auth.conf /etc/apt/sources.list.d/docker.list && \
+    \
+    # 7. Restore original sources list if overridden
+    if [ "${USE_PUBLIC_DEPS}" != "true" ] && [ "${TARGETARCH}" = "amd64" ]; then \
+        rm -rf /etc/apt/sources.list.d && \
+        if [ -d /etc/apt/sources.list.d.bak ]; then mv /etc/apt/sources.list.d.bak /etc/apt/sources.list.d; else mkdir -p /etc/apt/sources.list.d; fi && \
+        if [ -f /etc/apt/sources.list.bak ]; then mv /etc/apt/sources.list.bak /etc/apt/sources.list; fi ; \
+    fi
+
+ENTRYPOINT ["/usr/bin/docker"]

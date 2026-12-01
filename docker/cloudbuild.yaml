@@ -51,6 +51,13 @@ steps:
   wait_for: [ 'base' ]
 
 # Future supported versions of docker builder go here.
+- name: 'gcr.io/cloud-builders/docker'
+  args:
+    - 'build'
+    - '--tag=gcr.io/$PROJECT_ID/docker:29'
+    - '--file=Dockerfile-29'
+    - '.'
+  id: '29'
 
 # Test each version by using it to run "docker build" on itself.
 - name: 'gcr.io/$PROJECT_ID/docker:19.03.15'
@@ -78,6 +85,9 @@ steps:
   wait_for: ['24.0.9']
 
 # Tests for future supported versions of docker builder go here.
+- name: 'gcr.io/$PROJECT_ID/docker:29'
+  args: ['version']
+  wait_for: ['29']
 
 # Here are some things that can be done with this builder:
 
@@ -97,5 +107,6 @@ images:
 - 'gcr.io/$PROJECT_ID/docker:19.03.15'
 - 'gcr.io/$PROJECT_ID/docker:20.10.24'
 - 'gcr.io/$PROJECT_ID/docker:24.0.9'
+- 'gcr.io/$PROJECT_ID/docker:29'
 
 timeout: 1200s
