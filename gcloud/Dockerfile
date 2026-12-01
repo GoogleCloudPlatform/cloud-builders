@@ -36,6 +36,7 @@ RUN . /etc/os-release && \
         kubectl \
         kustomize \
         local-extract \
+        nomos \
         package-go-module \
         pubsub-emulator \
         skaffold \
