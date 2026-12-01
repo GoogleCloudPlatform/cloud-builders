@@ -1,0 +1,12 @@
+ARG BASE_IMAGE=gcr.io/cloud-builders/gcloud-slim:ub24-latest
+FROM ${BASE_IMAGE}
+
+ENV USE_GKE_GCLOUD_AUTH_PLUGIN=True
+
+# Install kubectl and gke-gcloud-auth-plugin components
+RUN /builder/google-cloud-sdk/bin/gcloud -q components install kubectl gke-gcloud-auth-plugin && \
+    rm -rf /builder/google-cloud-sdk/.install/.backup
+
+COPY kubectl.bash /builder/kubectl.bash
+
+ENTRYPOINT ["/builder/kubectl.bash"]

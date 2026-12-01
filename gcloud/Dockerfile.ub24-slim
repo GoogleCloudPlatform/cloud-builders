@@ -1,0 +1,72 @@
+ARG BASE_IMAGE=marketplace.gcr.io/google/ubuntu2404
+FROM ${BASE_IMAGE}
+
+COPY requirements.txt .
+
+# Configure pip to use internal PyPI mirror when USE_PUBLIC_DEPS is not true
+ARG PIP_INDEX_URL=https://us-python.pkg.dev/artifact-foundry-prod/python-3p-trusted/simple/
+ARG TARGETARCH
+ARG APT_AUTH=""
+ARG USE_PUBLIC_DEPS="true"
+
+# 1. Configure Apt sources: use default public Ubuntu mirrors when USE_PUBLIC_DEPS=true, or internal mirrors for internal amd64 builds
+RUN . /etc/os-release && \
+    if [ "${USE_PUBLIC_DEPS}" != "true" ] && [ "${TARGETARCH}" = "amd64" ]; then \
+        if [ -f /etc/apt/sources.list ]; then mv /etc/apt/sources.list /etc/apt/sources.list.bak; fi && \
+        if [ -d /etc/apt/sources.list.d ]; then mv /etc/apt/sources.list.d /etc/apt/sources.list.d.bak; fi && \
+        mkdir -p /etc/apt/sources.list.d && \
+        if [ -n "${APT_AUTH}" ]; then echo "${APT_AUTH}" > /etc/apt/auth.conf; fi && \
+        # Temporarily disable TLS validation to install ca-certificates; package signatures are still verified via GPG.
+        echo 'Acquire::https::Verify-Peer "false";' > /etc/apt/apt.conf.d/99ssl && \
+        echo 'Acquire::https::Verify-Host "false";' >> /etc/apt/apt.conf.d/99ssl && \
+        REPO_URL="https://us-apt.pkg.dev/remote/artifact-foundry-prod/ubuntu-3p-remote" ; \
+        echo "deb ${REPO_URL}-${VERSION_CODENAME} ${VERSION_CODENAME} main universe" > /etc/apt/sources.list.d/artifact-registry.list && \
+        echo "deb ${REPO_URL}-${VERSION_CODENAME}-updates ${VERSION_CODENAME}-updates main universe" >> /etc/apt/sources.list.d/artifact-registry.list && \
+        echo "deb ${REPO_URL}-${VERSION_CODENAME}-security ${VERSION_CODENAME}-security main universe" >> /etc/apt/sources.list.d/artifact-registry.list ; \
+    fi && \
+    \
+    # 2. Bootstrap ca-certificates, then enforce standard TLS verification
+    apt-get update -qqy && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -f /etc/apt/apt.conf.d/99ssl && \
+    \
+    # 3. Update, upgrade, and install required packages
+    apt-get update -qqy && \
+    apt-get dist-upgrade -y && \
+    apt-get -y install --no-install-recommends gcc python3-pip python3-venv python3-crcmod wget curl openssl bzip2 git openssh-client gnupg && \
+    \
+    # Setup Google Cloud SDK (latest)
+    mkdir -p /builder && \
+    wget -qO- https://dl.google.com/dl/cloudsdk/release/google-cloud-sdk.tar.gz | tar zxv -C /builder && \
+    /builder/google-cloud-sdk/install.sh --quiet \
+        --usage-reporting=false \
+        --bash-completion=false \
+        --path-update=false && \
+    \
+    python3 -m venv /opt/venv && \
+    if [ "${USE_PUBLIC_DEPS}" = "true" ]; then \
+        /opt/venv/bin/pip3 install -r requirements.txt ; \
+    else \
+        /opt/venv/bin/pip3 install --index-url ${PIP_INDEX_URL} -r requirements.txt ; \
+    fi && \
+    /opt/venv/bin/pip3 uninstall -y pip && \
+    \
+    # 4. Clean up temporary files, caches, and package lists
+    apt-get -y remove gcc wget python3-pip python3-venv && \
+    apt-get -y autoremove && \
+    apt-get clean && \
+    \
+    # 5. Restore original sources list if overridden
+    if [ "${USE_PUBLIC_DEPS}" != "true" ] && [ "${TARGETARCH}" = "amd64" ]; then \
+        rm -rf /etc/apt/sources.list.d && \
+        if [ -d /etc/apt/sources.list.d.bak ]; then mv /etc/apt/sources.list.d.bak /etc/apt/sources.list.d; else mkdir -p /etc/apt/sources.list.d; fi && \
+        if [ -f /etc/apt/sources.list.bak ]; then mv /etc/apt/sources.list.bak /etc/apt/sources.list; fi ; \
+    fi && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /etc/apt/auth.conf /builder/google-cloud-sdk/.install/.backup ~/.config/gcloud /requirements.txt
+
+COPY notice.sh /builder
+
+ENV PATH=/opt/venv/bin:/builder/google-cloud-sdk/bin/:$PATH
+RUN git config --system credential.helper gcloud.sh
+
+ENTRYPOINT ["/builder/notice.sh"]

@@ -16,8 +16,10 @@ limitations under the License.
 package fetcher
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -1024,3 +1026,355 @@ func TestUnzip(t *testing.T) {
 	}
 }
 
+// specialModeBits are the mode bits that must never be propagated from an
+// untrusted archive to the file system.
+const specialModeBits = os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+// archiveEntry describes a file or directory (name ends with "/") to put in a
+// test archive.
+type archiveEntry struct {
+	name    string
+	content string
+	mode    os.FileMode
+}
+
+// writeZip creates a zip archive at zipfile containing entries.
+func writeZip(t *testing.T, zipfile string, entries []archiveEntry) {
+	t.Helper()
+	outfile, err := os.Create(zipfile)
+	if err != nil {
+		t.Fatalf("Creating zipfile: %v", err)
+	}
+	writer := zip.NewWriter(outfile)
+	for _, entry := range entries {
+		fh := &zip.FileHeader{Name: entry.name}
+		m := entry.mode
+		if strings.HasSuffix(entry.name, "/") {
+			m |= os.ModeDir
+		}
+		fh.SetMode(m)
+		f, err := writer.CreateHeader(fh)
+		if err != nil {
+			t.Fatalf("Creating entry %s in zipfile: %v", entry.name, err)
+		}
+		if _, err := f.Write([]byte(entry.content)); err != nil {
+			t.Fatalf("Writing content for file %s in zipfile: %v", entry.name, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Closing zip writer: %v", err)
+	}
+	if err := outfile.Close(); err != nil {
+		t.Fatalf("Closing zipfile: %v", err)
+	}
+}
+
+// tarGz returns the bytes of a .tar.gz archive containing entries.
+func tarGz(t *testing.T, entries []archiveEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for _, entry := range entries {
+		mode := int64(entry.mode.Perm())
+		if entry.mode&os.ModeSetuid != 0 {
+			mode |= 04000
+		}
+		if entry.mode&os.ModeSetgid != 0 {
+			mode |= 02000
+		}
+		if entry.mode&os.ModeSticky != 0 {
+			mode |= 01000
+		}
+		h := &tar.Header{Name: entry.name, Mode: mode, Typeflag: tar.TypeReg, Size: int64(len(entry.content))}
+		if strings.HasSuffix(entry.name, "/") {
+			h.Typeflag = tar.TypeDir
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatalf("Writing header for %s in tarfile: %v", entry.name, err)
+		}
+		if _, err := tw.Write([]byte(entry.content)); err != nil {
+			t.Fatalf("Writing content for %s in tarfile: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Closing tar writer: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("Closing gzip writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// checkNoSpecialModeBits fails the test if path is missing, is not executable
+// by its owner, or has any of the setuid, setgid or sticky bits set.
+func checkNoSpecialModeBits(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Errorf("Stat(%v) got %v, want nil", path, err)
+		return
+	}
+	if got := info.Mode() & specialModeBits; got != 0 {
+		t.Errorf("%v has mode %v, want none of the setuid, setgid or sticky bits", path, info.Mode())
+	}
+	if info.Mode().Perm()&0700 != 0700 {
+		t.Errorf("%v has mode %v, want the owner permission bits to be preserved", path, info.Mode())
+	}
+}
+
+func TestSafeJoin(t *testing.T) {
+	tests := []struct {
+		base string
+		name string
+		want string // Empty if an error is expected.
+	}{
+		{base: "/workspace", name: "file.txt", want: "/workspace/file.txt"},
+		{base: "/workspace", name: "some/dir/file.txt", want: "/workspace/some/dir/file.txt"},
+		{base: "/workspace", name: "./file.txt", want: "/workspace/file.txt"},
+		{base: "/workspace", name: "some/../file.txt", want: "/workspace/file.txt"},
+		{base: "/workspace", name: "..file.txt", want: "/workspace/..file.txt"},
+		{base: "/workspace", name: "some/..", want: "/workspace"},
+		{base: "/workspace/", name: "file.txt", want: "/workspace/file.txt"},
+		{base: "relative/dir", name: "file.txt", want: "relative/dir/file.txt"},
+		{base: "", name: "file.txt", want: "file.txt"},
+		// An absolute name is rooted at a non-empty base, so it stays inside.
+		{base: "/workspace", name: "/etc/passwd", want: "/workspace/etc/passwd"},
+
+		{base: "/workspace", name: ".."},
+		{base: "/workspace", name: "../file.txt"},
+		{base: "/workspace", name: "../../etc/passwd"},
+		{base: "/workspace", name: "some/../../file.txt"},
+		// Shares a string prefix with base, but is a sibling directory.
+		{base: "/workspace", name: "../workspace-other/file.txt"},
+		{base: "relative/dir", name: "../file.txt"},
+		{base: "", name: "../file.txt"},
+		// With an empty base, an absolute name is not rooted anywhere.
+		{base: "", name: "/etc/passwd"},
+	}
+	for _, test := range tests {
+		got, err := safeJoin(test.base, test.name)
+		if test.want == "" {
+			if err == nil {
+				t.Errorf("safeJoin(%q, %q) got (%q, nil), want an error", test.base, test.name, got)
+			}
+			continue
+		}
+		if err != nil || got != test.want {
+			t.Errorf("safeJoin(%q, %q) got (%q, %v), want (%q, nil)", test.base, test.name, got, err, test.want)
+		}
+	}
+}
+
+func TestFetchObjectRejectsPathTraversal(t *testing.T) {
+	escapingObject := "some/../../escaped"
+
+	tests := []struct {
+		name string
+		job  job
+	}{
+		{
+			name: "filename escapes destination dir",
+			job:  job{bucket: successBucket, object: sfile1, filename: "../escaped.txt"},
+		},
+		{
+			name: "object escapes staging dir",
+			job:  job{bucket: successBucket, object: escapingObject, filename: "localfile.txt"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tc, teardown := buildTestContext(t)
+			defer teardown()
+			tc.gf.DestDir = filepath.Join(tc.workDir, "dest")
+			tc.gcs.objects[formatGCSName(successBucket, escapingObject, generation)] = fakeGCSResponse{content: sfile1Contents}
+
+			report := tc.gf.fetchObject(context.Background(), test.job)
+
+			if report.success {
+				t.Errorf("report.success got true, want false")
+			}
+			if report.err == nil || !strings.Contains(report.err.Error(), "illegal path") {
+				t.Errorf("report.err got %v, want contains %q", report.err, "illegal path")
+			}
+			// A path traversal can never succeed, so it must not be retried.
+			if len(report.attempts) != 1 {
+				t.Errorf("len(report.attempts) got %d, want 1", len(report.attempts))
+			}
+
+			// Only the (possibly not yet created) destination and staging
+			// directories may exist; nothing may be written next to them.
+			infos, err := ioutil.ReadDir(tc.workDir)
+			if err != nil {
+				t.Fatalf("ReadDir(%v) err = %v, want nil", tc.workDir, err)
+			}
+			for _, info := range infos {
+				if info.Name() != "dest" && info.Name() != ".staging" {
+					t.Errorf("found %q in %v, want nothing outside of the destination and staging dirs", info.Name(), tc.workDir)
+				}
+			}
+		})
+	}
+}
+
+func TestFetchFromManifestRejectsPathTraversal(t *testing.T) {
+	tc, teardown := buildTestContext(t)
+	defer teardown()
+
+	manifest := "traversal-manifest.json"
+	tc.gcs.objects[formatGCSName(successBucket, manifest, generation)] = fakeGCSResponse{content: []byte(`{
+		"sfile1.js":     {"SourceURL": "gs://success-bucket/sfile1.js", "Sha1Sum": ""},
+		"../escaped.js": {"SourceURL": "gs://success-bucket/sfile2.jpg", "Sha1Sum": ""}
+	}`)}
+	tc.gf.DestDir = filepath.Join(tc.workDir, "dest")
+	tc.gf.Object = manifest
+
+	wantErrStr := "illegal path"
+	err := tc.gf.fetchFromManifest(context.Background())
+	if err == nil || !strings.Contains(err.Error(), wantErrStr) {
+		t.Errorf("fetchFromManifest() err=%v, want contains %q", err, wantErrStr)
+	}
+
+	escaped := filepath.Join(tc.workDir, "escaped.js")
+	if _, err := os.Stat(escaped); !os.IsNotExist(err) {
+		t.Errorf("file %q exists, want not exists", escaped)
+	}
+	// The manifest is rejected as a whole, so the valid entry is not fetched.
+	valid := filepath.Join(tc.gf.DestDir, "sfile1.js")
+	if _, err := os.Stat(valid); !os.IsNotExist(err) {
+		t.Errorf("file %q exists, want not exists", valid)
+	}
+}
+
+func TestFetchFromTarGz(t *testing.T) {
+	tc, teardown := buildTestContext(t)
+	defer teardown()
+
+	tgz := "source.tgz"
+	tc.gcs.objects[formatGCSName(successBucket, tgz, generation)] = fakeGCSResponse{content: tarGz(t, []archiveEntry{
+		{name: "bin/", mode: 0755 | os.ModeSticky},
+		{name: "bin/tool", content: "tool content", mode: 0755 | os.ModeSetuid | os.ModeSetgid},
+		// Unless running as root, the kernel clears the setuid and setgid bits
+		// of a file when it is written to, so also check an empty file.
+		{name: "bin/empty", mode: 0755 | os.ModeSetuid | os.ModeSetgid},
+	})}
+	tc.gf.DestDir = filepath.Join(tc.workDir, "dest")
+	if err := os.MkdirAll(tc.gf.DestDir, 0777); err != nil {
+		t.Fatalf("Creating dest dir: %v", err)
+	}
+	tc.gf.Object = tgz
+
+	if err := tc.gf.fetchFromTarGz(context.Background()); err != nil {
+		t.Fatalf("fetchFromTarGz() got %v, want nil", err)
+	}
+
+	tool := filepath.Join(tc.gf.DestDir, "bin", "tool")
+	got, err := ioutil.ReadFile(tool)
+	if err != nil {
+		t.Fatalf("ReadFile(%v) got %v, want nil", tool, err)
+	}
+	if want := "tool content"; string(got) != want {
+		t.Errorf("ReadFile(%v) got %q, want %q", tool, got, want)
+	}
+	checkNoSpecialModeBits(t, filepath.Join(tc.gf.DestDir, "bin"))
+	checkNoSpecialModeBits(t, tool)
+	checkNoSpecialModeBits(t, filepath.Join(tc.gf.DestDir, "bin", "empty"))
+}
+
+func TestFetchFromTarGzRejectsPathTraversal(t *testing.T) {
+	tests := []struct {
+		name    string
+		entry   archiveEntry
+		escaped string // Relative to the parent of the destination dir.
+	}{
+		{name: "file", entry: archiveEntry{name: "../escaped.txt", content: "escaped", mode: 0644}, escaped: "escaped.txt"},
+		{name: "nested file", entry: archiveEntry{name: "some/../../escaped.txt", content: "escaped", mode: 0644}, escaped: "escaped.txt"},
+		{name: "directory", entry: archiveEntry{name: "../escaped/", mode: 0755}, escaped: "escaped"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tc, teardown := buildTestContext(t)
+			defer teardown()
+
+			tgz := "source.tgz"
+			tc.gcs.objects[formatGCSName(successBucket, tgz, generation)] = fakeGCSResponse{content: tarGz(t, []archiveEntry{test.entry})}
+			tc.gf.DestDir = filepath.Join(tc.workDir, "dest")
+			if err := os.MkdirAll(tc.gf.DestDir, 0777); err != nil {
+				t.Fatalf("Creating dest dir: %v", err)
+			}
+			tc.gf.Object = tgz
+
+			wantErrStr := "illegal path"
+			err := tc.gf.fetchFromTarGz(context.Background())
+			if err == nil || !strings.Contains(err.Error(), wantErrStr) {
+				t.Errorf("fetchFromTarGz() err=%v, want contains %q", err, wantErrStr)
+			}
+			escaped := filepath.Join(tc.workDir, test.escaped)
+			if _, err := os.Stat(escaped); !os.IsNotExist(err) {
+				t.Errorf("%q exists, want not exists", escaped)
+			}
+		})
+	}
+}
+
+func TestUnzipRejectsPathTraversal(t *testing.T) {
+	tests := []struct {
+		name    string
+		entry   archiveEntry
+		escaped string // Relative to the parent of the unzip dir.
+	}{
+		{name: "file", entry: archiveEntry{name: "../escaped.txt", content: "escaped", mode: 0644}, escaped: "escaped.txt"},
+		{name: "nested file", entry: archiveEntry{name: "some/../../escaped.txt", content: "escaped", mode: 0644}, escaped: "escaped.txt"},
+		{name: "directory", entry: archiveEntry{name: "../escaped/", mode: 0755}, escaped: "escaped"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			zipfile := filepath.Join(tmp, "source.zip")
+			writeZip(t, zipfile, []archiveEntry{test.entry})
+			dest := filepath.Join(tmp, "unzip")
+			if err := os.MkdirAll(dest, 0777); err != nil {
+				t.Fatalf("Creating unzip dir: %v", err)
+			}
+
+			wantErrStr := "illegal path"
+			_, err := unzip(zipfile, dest)
+			if err == nil || !strings.Contains(err.Error(), wantErrStr) {
+				t.Errorf("unzip() err=%v, want contains %q", err, wantErrStr)
+			}
+			escaped := filepath.Join(tmp, test.escaped)
+			if _, err := os.Stat(escaped); !os.IsNotExist(err) {
+				t.Errorf("%q exists, want not exists", escaped)
+			}
+		})
+	}
+}
+
+func TestUnzipStripsSpecialModeBits(t *testing.T) {
+	tmp := t.TempDir()
+	zipfile := filepath.Join(tmp, "source.zip")
+	writeZip(t, zipfile, []archiveEntry{
+		// This directory is created when its entry is extracted.
+		{name: "bin/", mode: 0755 | os.ModeSticky},
+		{name: "bin/tool", content: "tool content", mode: 0755 | os.ModeSetuid | os.ModeSetgid},
+		// Unless running as root, the kernel clears the setuid and setgid bits
+		// of a file when it is written to, so also check an empty file.
+		{name: "bin/empty", mode: 0755 | os.ModeSetuid | os.ModeSetgid},
+		// This directory is created as the parent of a file, and only gets its
+		// mode from its own entry afterwards.
+		{name: "lib/tool", content: "tool content", mode: 0755 | os.ModeSetuid | os.ModeSetgid},
+		{name: "lib/", mode: 0755 | os.ModeSetgid | os.ModeSticky},
+	})
+	dest := filepath.Join(tmp, "unzip")
+	if err := os.MkdirAll(dest, 0777); err != nil {
+		t.Fatalf("Creating unzip dir: %v", err)
+	}
+
+	if _, err := unzip(zipfile, dest); err != nil {
+		t.Fatalf("unzip() got %v, want nil", err)
+	}
+
+	for _, name := range []string{"bin", "bin/tool", "bin/empty", "lib", "lib/tool"} {
+		checkNoSpecialModeBits(t, filepath.Join(dest, name))
+	}
+}

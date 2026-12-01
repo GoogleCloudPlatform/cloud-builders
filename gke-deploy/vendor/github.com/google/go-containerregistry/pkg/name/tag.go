@@ -15,11 +15,12 @@
 package name
 
 import (
+	"encoding"
+	"encoding/json"
 	"strings"
 )
 
 const (
-	defaultTag = "latest"
 	// TODO(dekkagaijin): use the docker/distribution regexes for validation.
 	tagChars = "abcdefghijklmnopqrstuvwxyz0123456789_-.ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	tagDelim = ":"
@@ -32,8 +33,11 @@ type Tag struct {
 	original string
 }
 
-// Ensure Tag implements Reference
 var _ Reference = (*Tag)(nil)
+var _ encoding.TextMarshaler = (*Tag)(nil)
+var _ encoding.TextUnmarshaler = (*Tag)(nil)
+var _ json.Marshaler = (*Tag)(nil)
+var _ json.Unmarshaler = (*Tag)(nil)
 
 // Context implements Reference.
 func (t Tag) Context() Repository {
@@ -47,10 +51,7 @@ func (t Tag) Identifier() string {
 
 // TagStr returns the tag component of the Tag.
 func (t Tag) TagStr() string {
-	if t.tag != "" {
-		return t.tag
-	}
-	return defaultTag
+	return t.tag
 }
 
 // Name returns the name from which the Tag was derived.
@@ -69,7 +70,7 @@ func (t Tag) Scope(action string) string {
 }
 
 func checkTag(name string) error {
-	return checkElement("tag", name, tagChars, 1, 127)
+	return checkElement("tag", name, tagChars, 1, 128)
 }
 
 // NewTag returns a new Tag representing the given name, according to the given strictness.
@@ -84,6 +85,9 @@ func NewTag(name string, opts ...Option) (Tag, error) {
 	if len(parts) > 1 && !strings.Contains(parts[len(parts)-1], regRepoDelimiter) {
 		base = strings.Join(parts[:len(parts)-1], tagDelim)
 		tag = parts[len(parts)-1]
+		if tag == "" {
+			return Tag{}, newErrBadName("%s must specify a tag name after the colon", name)
+		}
 	}
 
 	// We don't require a tag, but if we get one check it's valid,
@@ -96,6 +100,10 @@ func NewTag(name string, opts ...Option) (Tag, error) {
 		}
 	}
 
+	if tag == "" {
+		tag = opt.defaultTag
+	}
+
 	repo, err := NewRepository(base, opts...)
 	if err != nil {
 		return Tag{}, err
@@ -105,4 +113,34 @@ func NewTag(name string, opts ...Option) (Tag, error) {
 		tag:        tag,
 		original:   name,
 	}, nil
+}
+
+// MarshalJSON formats the Tag into a string for JSON serialization.
+func (t Tag) MarshalJSON() ([]byte, error) { return json.Marshal(t.String()) }
+
+// UnmarshalJSON parses a JSON string into a Tag.
+func (t *Tag) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	n, err := NewTag(s)
+	if err != nil {
+		return err
+	}
+	*t = n
+	return nil
+}
+
+// MarshalText formats the tag into a string for text serialization.
+func (t Tag) MarshalText() ([]byte, error) { return []byte(t.String()), nil }
+
+// UnmarshalText parses a text string into a Tag.
+func (t *Tag) UnmarshalText(data []byte) error {
+	n, err := NewTag(string(data))
+	if err != nil {
+		return err
+	}
+	*t = n
+	return nil
 }

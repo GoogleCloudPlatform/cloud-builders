@@ -228,6 +228,25 @@ func (gf *Fetcher) recordSuccess(j job, started time.Time, size sizeBytes, final
 	}
 }
 
+// safeJoin joins name onto base and returns the result only if it is still
+// located inside base. name is untrusted input (a zip or tar entry name, a
+// manifest key, or a GCS object name), so it may contain ".." elements, or be
+// an absolute path, in an attempt to write outside of base.
+//
+// The check is lexical: it does not resolve symlinks. That is sufficient here
+// because the fetcher never creates symlinks itself.
+func safeJoin(base, name string) (string, error) {
+	target := filepath.Join(base, name)
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return "", fmt.Errorf("illegal path %q: %v", name, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("illegal path %q: resolves outside of %q", name, base)
+	}
+	return target, nil
+}
+
 // fetchObject is responsible for trying (and retrying) to fetch a single file
 // from GCS. It first downloads the file to a temp file, then renames it to
 // the final location and sets the permissions on the final file.
@@ -236,6 +255,20 @@ func (gf *Fetcher) fetchObject(ctx context.Context, j job) *jobReport {
 	defer func() {
 		report.completed = time.Now()
 	}()
+
+	// The final filename comes from untrusted input (a manifest key or the
+	// GCS object name), so refuse to write outside of the destination
+	// directory. This will never succeed on retry, so fail immediately.
+	dest := gf.DestDir
+	if j.destDirOverride != "" {
+		dest = j.destDirOverride
+	}
+	finalname, err := safeJoin(dest, j.filename)
+	if err != nil {
+		gf.logErr("Refusing to fetch %s: %v", formatGCSName(j.bucket, j.object, j.generation), err)
+		gf.recordFailure(j, time.Now(), noTimeout, err, report)
+		return report
+	}
 
 	var tmpfile string
 	var backoff time.Duration
@@ -262,7 +295,14 @@ func (gf *Fetcher) fetchObject(ctx context.Context, j job) *jobReport {
 		// Download to temp location [DestDir]/[StagingDir]/[Bucket]-[Object]-[fuzz]-[retry]
 		// If fetchObjectOnceWithTimeout() times out, this file will be orphaned and we can
 		// clean it up later.
-		tmpfile = filepath.Join(gf.StagingDir, fmt.Sprintf("%s-%s-%d-%d", j.bucket, j.object, fuzz, retrynum))
+		// The object name is untrusted input, so refuse to write outside of the
+		// staging directory. This will never succeed on retry, so stop retrying.
+		tmpfile, err = safeJoin(gf.StagingDir, fmt.Sprintf("%s-%s-%d-%d", j.bucket, j.object, fuzz, retrynum))
+		if err != nil {
+			gf.logErr("Refusing to fetch %s: %v", formatGCSName(j.bucket, j.object, j.generation), err)
+			gf.recordFailure(j, started, noTimeout, err, report)
+			break
+		}
 		if err := gf.ensureFolders(tmpfile); err != nil {
 			e := fmt.Errorf("creating folders for temp file %q: %v", tmpfile, err)
 			gf.recordFailure(j, started, noTimeout, e, report)
@@ -282,11 +322,6 @@ func (gf *Fetcher) fetchObject(ctx context.Context, j job) *jobReport {
 		}
 
 		// Rename the temp file to the final filename
-		dest := gf.DestDir
-		if j.destDirOverride != "" {
-			dest = j.destDirOverride
-		}
-		finalname := filepath.Join(dest, j.filename)
 		if err := gf.ensureFolders(finalname); err != nil {
 			e := fmt.Errorf("creating folders for final file %q: %v", finalname, err)
 			gf.recordFailure(j, started, noTimeout, e, report)
@@ -602,6 +637,12 @@ func (gf *Fetcher) fetchFromManifest(ctx context.Context) (err error) {
 	// Create the jobs
 	var jobs []job
 	for filename, info := range files {
+		// Manifest keys are untrusted input. Reject the whole manifest, before
+		// anything is downloaded, if any key would be written outside of the
+		// destination directory.
+		if _, err := safeJoin(gf.DestDir, filename); err != nil {
+			return fmt.Errorf("invalid entry in manifest file %q: %v", manifestFile, err)
+		}
 		bucket, object, generation, err := common.ParseBucketObject(info.SourceURL)
 		if err != nil {
 			return fmt.Errorf("parsing bucket/object from %q: %v", info.SourceURL, err)
@@ -774,12 +815,21 @@ func unzip(zipfile, dest string) (numFiles int, err error) {
 
 	numFiles = 0
 	for _, file := range zipReader.File {
-		target := filepath.Join(dest, file.Name)
+		// Entry names are untrusted input, so refuse to extract outside of dest
+		// (aka "Zip Slip").
+		target, err := safeJoin(dest, file.Name)
+		if err != nil {
+			return 0, fmt.Errorf("extracting archive %s: %v", zipfile, err)
+		}
+
+		// Entry modes are untrusted input too. Only keep the permission bits so
+		// that the archive cannot create setuid, setgid or sticky files.
+		mode := file.Mode().Perm()
 
 		if file.FileInfo().IsDir() {
 			// Create directory with appropriate permissions if it doesn't exist.
 			if _, err := os.Stat(target); os.IsNotExist(err) {
-				if err := os.MkdirAll(target, file.Mode()); err != nil {
+				if err := os.MkdirAll(target, mode); err != nil {
 					return 0, fmt.Errorf("making directory %s: %v", target, err)
 				}
 				continue
@@ -789,7 +839,7 @@ func unzip(zipfile, dest string) (numFiles int, err error) {
 			// If directory already exists, it may have been created below as a
 			// parent directory when processing a file. In this case, we must
 			// set the directory's permissions correctly.
-			if err := os.Chmod(target, file.Mode()); err != nil {
+			if err := os.Chmod(target, mode); err != nil {
 				return 0, fmt.Errorf("setting permissions on %s: %v", target, err)
 			}
 			continue
@@ -811,7 +861,7 @@ func unzip(zipfile, dest string) (numFiles int, err error) {
 			return 0, fmt.Errorf("opening file in %s: %v", target, err)
 		}
 		if err := func() (ferr error) {
-			writer, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE, file.Mode())
+			writer, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE, mode)
 			if err != nil {
 				return fmt.Errorf("opening target file %s: %v", target, err)
 			}
@@ -884,15 +934,23 @@ func (gf *Fetcher) fetchFromTarGz(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
-		n := filepath.Join(gf.DestDir, h.Name)
+		// Entry names are untrusted input, so refuse to extract outside of the
+		// destination directory (aka "Tar Slip").
+		n, err := safeJoin(gf.DestDir, h.Name)
+		if err != nil {
+			return fmt.Errorf("extracting archive %s: %v", tgzfile, err)
+		}
+		// Entry modes are untrusted input too. Only keep the permission bits so
+		// that the archive cannot create setuid, setgid or sticky files.
+		mode := h.FileInfo().Mode().Perm()
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if err := gf.OS.MkdirAll(n, h.FileInfo().Mode()); err != nil {
+			if err := gf.OS.MkdirAll(n, mode); err != nil {
 				return err
 			}
 		case tar.TypeReg:
 			if err := func() error {
-				f, err := os.OpenFile(n, os.O_WRONLY|os.O_CREATE, h.FileInfo().Mode())
+				f, err := os.OpenFile(n, os.O_WRONLY|os.O_CREATE, mode)
 				if err != nil {
 					return err
 				}

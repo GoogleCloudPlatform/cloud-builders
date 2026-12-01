@@ -19,7 +19,6 @@ import (
 )
 
 // Image defines the interface for interacting with an OCI v1 image.
-//go:generate counterfeiter -o fake/image.go . Image
 type Image interface {
 	// Layers returns the ordered collection of filesystem layers that comprise this image.
 	// The order of the list is oldest/base layer first, and most-recent/top layer last.
@@ -31,13 +30,14 @@ type Image interface {
 	// Size returns the size of the manifest.
 	Size() (int64, error)
 
-	// ConfigName returns the hash of the image's config file.
+	// ConfigName returns the hash of the image's config file, also known as
+	// the Image ID.
 	ConfigName() (Hash, error)
 
 	// ConfigFile returns this image's config file.
 	ConfigFile() (*ConfigFile, error)
 
-	// RawConfigFile returns the serialized bytes of ConfigFile()
+	// RawConfigFile returns the serialized bytes of ConfigFile().
 	RawConfigFile() ([]byte, error)
 
 	// Digest returns the sha256 of this image's manifest.

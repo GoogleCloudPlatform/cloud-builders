@@ -1,0 +1,5 @@
+# The modern ub24-latest image for wget is unified with curl (containing both tools).
+ARG BASE_IMAGE=gcr.io/cloud-builders/curl:ub24-latest
+FROM ${BASE_IMAGE}
+
+ENTRYPOINT ["/usr/bin/wget"]

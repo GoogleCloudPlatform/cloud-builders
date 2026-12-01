@@ -1,0 +1,6 @@
+ARG BASE_IMAGE=gcr.io/cloud-builders/gcloud-slim:ub24-latest
+FROM ${BASE_IMAGE}
+
+COPY notice.sh /usr/bin
+
+ENTRYPOINT ["/usr/bin/notice.sh"]
