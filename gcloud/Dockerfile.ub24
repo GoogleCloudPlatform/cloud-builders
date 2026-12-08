@@ -34,8 +34,7 @@ RUN . /etc/os-release && \
         gke-gcloud-auth-plugin \
         kubectl \
         kustomize \
-        local-extract \
-        skaffold && \
+        local-extract && \
     /builder/google-cloud-sdk/bin/gcloud components list && \
     \
     # 3. Clean up temporary files, caches, and package lists
