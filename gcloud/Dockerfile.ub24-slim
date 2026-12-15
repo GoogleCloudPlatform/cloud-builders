@@ -45,9 +45,9 @@ RUN . /etc/os-release && \
     \
     python3 -m venv /opt/venv && \
     if [ "${USE_PUBLIC_DEPS}" = "true" ]; then \
-        /opt/venv/bin/pip3 install -r requirements.txt ; \
+        /opt/venv/bin/pip3 install --require-hashes -r requirements.txt ; \
     else \
-        /opt/venv/bin/pip3 install --index-url ${PIP_INDEX_URL} -r requirements.txt ; \
+        /opt/venv/bin/pip3 install --index-url ${PIP_INDEX_URL} --require-hashes -r requirements.txt ; \
     fi && \
     /opt/venv/bin/pip3 uninstall -y pip && \
     \

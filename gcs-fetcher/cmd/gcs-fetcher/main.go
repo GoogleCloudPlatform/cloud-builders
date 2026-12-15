@@ -130,8 +130,14 @@ type realGCS struct {
 	client *storage.Client
 }
 
-func (gp realGCS) NewReader(ctx context.Context, bucket, object string) (io.ReadCloser, error) {
-	return gp.client.Bucket(bucket).Object(object).NewReader(ctx)
+// NewReader returns a reader for the given object, pinned to generation if it
+// is greater than zero.
+func (gp realGCS) NewReader(ctx context.Context, bucket, object string, generation int64) (io.ReadCloser, error) {
+	obj := gp.client.Bucket(bucket).Object(object)
+	if generation > 0 {
+		obj = obj.Generation(generation)
+	}
+	return obj.NewReader(ctx)
 }
 
 // realOS merely wraps the os package implementations.
