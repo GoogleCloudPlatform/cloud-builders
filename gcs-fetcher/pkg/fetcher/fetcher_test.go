@@ -105,10 +105,14 @@ type fakeGCSResponse struct {
 type fakeGCS struct {
 	t       *testing.T
 	objects map[string]fakeGCSResponse
+
+	// gotGenerations records the generation passed to each NewReader call.
+	gotGenerations []int64
 }
 
-func (f *fakeGCS) NewReader(context context.Context, bucket, object string) (io.ReadCloser, error) {
+func (f *fakeGCS) NewReader(context context.Context, bucket, object string, gen int64) (io.ReadCloser, error) {
 	f.t.Helper()
+	f.gotGenerations = append(f.gotGenerations, gen)
 	name := formatGCSName(bucket, object, generation)
 
 	response, ok := f.objects[name]
@@ -284,6 +288,27 @@ func TestFetchObjectOnceStoresFile(t *testing.T) {
 	}
 	if !bytes.Equal(got, sfile1Contents) {
 		t.Fatalf("ReadFile(%v) got %v, want %v", dest, got, sfile1Contents)
+	}
+}
+
+func TestFetchObjectOncePassesGeneration(t *testing.T) {
+	for _, gen := range []int64{0, generation} {
+		t.Run(fmt.Sprintf("generation_%d", gen), func(t *testing.T) {
+			tc, teardown := buildTestContext(t)
+			defer teardown()
+
+			j := job{bucket: successBucket, object: sfile1, generation: gen}
+			dest := filepath.Join(tc.workDir, "sfile1.tmp")
+
+			result := tc.gf.fetchObjectOnce(context.Background(), j, dest, make(chan struct{}, 1))
+
+			if result.err != nil {
+				t.Fatalf("fetchObjectOnce(generation=%d) result.err got %v, want nil", gen, result.err)
+			}
+			if len(tc.gcs.gotGenerations) != 1 || tc.gcs.gotGenerations[0] != gen {
+				t.Errorf("fetchObjectOnce(generation=%d) passed generations %v to GCS.NewReader, want [%d]", gen, tc.gcs.gotGenerations, gen)
+			}
+		})
 	}
 }
 
