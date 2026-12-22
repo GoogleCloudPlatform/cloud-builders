@@ -19,6 +19,7 @@ RUN if [ "${USE_PUBLIC_DEPS}" != "true" ]; then \
         ca-certificates \
         curl \
         make \
+        coreutils \
         software-properties-common && \
     \
     if [ "${USE_PUBLIC_DEPS}" != "true" ]; then \
