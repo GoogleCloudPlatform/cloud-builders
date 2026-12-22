@@ -135,7 +135,10 @@ type OS interface {
 
 // GCS allows us to inject dependencies to facilitate testing.
 type GCS interface {
-	NewReader(ctx context.Context, bucket, object string) (io.ReadCloser, error)
+	// NewReader returns a reader for the given object. If generation is greater
+	// than zero, the read is pinned to that object generation; otherwise the
+	// live object is read.
+	NewReader(ctx context.Context, bucket, object string, generation int64) (io.ReadCloser, error)
 }
 
 // Fetcher is the main workhorse of this package and does all the heavy lifting.
@@ -387,7 +390,7 @@ func (gf *Fetcher) fetchObjectOnceWithTimeout(ctx context.Context, j job, timeou
 func (gf *Fetcher) fetchObjectOnce(ctx context.Context, j job, dest string, breakerSig <-chan struct{}) fetchOnceResult {
 	var result fetchOnceResult
 
-	r, err := gf.GCS.NewReader(ctx, j.bucket, j.object)
+	r, err := gf.GCS.NewReader(ctx, j.bucket, j.object, j.generation)
 	if err != nil {
 		// Check for AccessDenied failure here and return a useful error message on Stderr and exit immediately.
 		if gerr, ok := err.(*googleapi.Error); ok && gerr.Code == http.StatusForbidden {
