@@ -160,6 +160,32 @@ steps:
   args: ['get', 'golang.org/x/net/context']
   env: ['GOPATH=/tmp']
 
+# GIT_CONFIG_VAL is split into "git config --global" arguments, honoring
+# quotes, and must not be evaluated by the shell.
+- name: 'gcr.io/$PROJECT_ID/go:alpine-1.22'
+  args: ['version']
+  env:
+  - 'GOPATH=/tmp'
+  - 'GIT_CONFIG_GLOBAL=/workspace/git_config_val_alpine'
+  - 'GIT_CONFIG_VAL=url."https://github.com/$$(touch /workspace/git_config_val_injected)".insteadOf "https://example.com/"'
+- name: 'gcr.io/$PROJECT_ID/go:debian-1.22'
+  args: ['version']
+  env:
+  - 'GOPATH=/tmp'
+  - 'GIT_CONFIG_GLOBAL=/workspace/git_config_val_debian'
+  - 'GIT_CONFIG_VAL=url."https://github.com/$$(touch /workspace/git_config_val_injected)".insteadOf "https://example.com/"'
+- name: 'alpine'
+  entrypoint: 'sh'
+  args:
+  - '-c'
+  - |
+    set -e
+    test ! -e git_config_val_injected
+    for f in git_config_val_alpine git_config_val_debian; do
+      grep -qF '[url "https://github.com/$$(touch /workspace/git_config_val_injected)"]' $$f
+      grep -qF 'insteadOf = https://example.com/' $$f
+    done
+
 # Test the examples.
 
 - name: 'golang'
