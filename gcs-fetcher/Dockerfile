@@ -1,4 +1,4 @@
-FROM golang@sha256:957952ae74dc010608717144399a59a2c6e82ea03d63be1c7ff6577c5a135f93 AS build-env
+FROM golang@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9 AS build-env
 ADD . /go-src
 WORKDIR /go-src
 ARG cmd
